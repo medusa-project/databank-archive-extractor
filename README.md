@@ -2,13 +2,13 @@
 
 A Ruby worker that inspects archive files stored in Amazon S3 and reports their contents to Databank. It supports ZIP, gzip, tar/gzip, 7-Zip, TAR, RAR, XZ, and other archives handled by libarchive, and uses 7-Zip as an additional CLI fallback.
 
-The worker downloads an object from S3, generates a nested-item listing and optional text peek, uploads the result as JSON to S3, and publishes a notification to Amazon SQS.
+The worker reads an object from a mounted S3 filesystem, generates a nested-item listing and optional text peek, uploads the result as JSON to S3, and publishes a notification to Amazon SQS.
 
 ## Features
 
 - Extracts ZIP, gzip, TAR, 7-Zip, RAR, and XZ archive listings
-- Generates MIME type information and HTML archive previews
-- Handles small files from ephemeral storage and large files from an attached EFS mount
+- Infers entry MIME types from filenames and generates HTML archive previews
+- Lists archive entries without writing them to EFS or extracting them to local disk
 - Filters common macOS metadata entries
 - Falls back to 7-Zip for supported archive formats
 - Reports S3 download/upload and extraction errors through SQS
@@ -54,7 +54,9 @@ export RUBY_HOME="$(pwd)"
 export RUBY_ENV=demo
 ```
 
-Environment-specific AWS settings are defined in `config/settings.yml` and `config/settings/<environment>.yml`. Configure the AWS region, SQS queue name and URL, JSON result bucket, EFS mount point, and ephemeral storage path for the deployment environment.
+Environment-specific AWS settings are defined in `config/settings.yml` and `config/settings/<environment>.yml`. Configure the AWS region, SQS queue name and URL, JSON result bucket, and bucket names for the deployment environment. The input buckets must be mounted under `/mnt/<bucket-name>/` and support the read and seek operations used by the archive readers.
+
+Entry MIME types are based on filenames rather than content; unknown extensions are reported as `application/octet-stream`. ZIP listings use archive metadata without extracting entries. Compressed TAR and standalone gzip files are read and decompressed as streams to identify entries and sizes, but their contents are not written to disk. Processing time and network reads can therefore still be substantial for large compressed files, and listings are held in memory.
 
 The worker requires AWS credentials and permissions to:
 

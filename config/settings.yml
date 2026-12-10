@@ -1,3 +1,11 @@
 aws:
     region: "us-east-2"
+    dynamodb:
+        lock_table: databank-archive-extractor-lock-table
+
+bucket_name:
+    databank_demo_main: 'databank-demo-main'
+    databank_main: 'databank-main'
+    medusa_demo_main: 'medusa-demo-main'
+    medusa_main: 'medusa-main'
 

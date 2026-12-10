@@ -9,205 +9,289 @@ class TestArchiveExtractor < Minitest::Test
     binary_name = 'test'
     web_id = 'test-id'
     mime_type = 'application/zip'
-    @sqs = mock()
-    @s3_client = mock()
-    @s3_transfer_manager = mock()
-    @archive_extractor = ArchiveExtractor.new(bucket_name, object_key, binary_name, web_id, mime_type, @sqs, @s3_client, @s3_transfer_manager)
+    @stubbed_s3_client = Aws::S3::Client.new(stub_responses: true)
+    @stubbed_ecs_client = Aws::ECS::Client.new(stub_responses: true)
+    @local_dynamodb_client = Aws::DynamoDB::Client.new(endpoint: 'http://dynamodb-local-extractor:8000', region: 'us-east-2')
+    @local_sqs_client = Aws::SQS::Client.new(endpoint: 'http://elasticmq-extractor:9324', region: 'us-east-2')
+    @archive_extractor = ArchiveExtractor.new(bucket_name, object_key, binary_name, web_id, mime_type, @local_sqs_client, @stubbed_s3_client, @local_dynamodb_client, @stubbed_ecs_client)
   end
 
   def test_extract
     # setup
-    @archive_extractor.binary_name = 'test.zip'
-    @archive_extractor.web_id = 'test-zip'
+    @archive_extractor.bucket_name = 'databank-demo-main'
+    @archive_extractor.binary_name = 'databank-main-demo.zip'
+    @archive_extractor.web_id = 'test-extract'
     @archive_extractor.mime_type = 'application/zip'
-    @archive_extractor.object_key = 'test.zip'
-    resp = mock()
-    resp.expects(:object_size).returns(23_456_789_123)
-    @s3_client.expects(:get_object_attributes).with({ bucket: 'test-bucket', key: 'test.zip', object_attributes: ['ObjectSize']}).returns(resp)
-    del_path = "#{Settings.aws.efs.mount_point}#{@archive_extractor.bucket_name}_#{@archive_extractor.web_id}"
-    local_path = "#{del_path}/#{@archive_extractor.object_key}"
-    file_path = "#{ENV['RUBY_HOME']}/test/test.zip"
-    dirname = File.dirname(local_path)
-    unless File.directory?(dirname)
-      FileUtils.mkdir_p(dirname)
-    end
-    FileUtils.cp(file_path, local_path)
-    @s3_transfer_manager.expects(:download_file).with(local_path,
-                                                      bucket: @archive_extractor.bucket_name,
-                                                      key: @archive_extractor.object_key,
-                                                      thread_count: 6,
-                                                      progress_callback: instance_of(Proc)).returns(true)
+    @archive_extractor.object_key = 'databank-main-demo.zip'
 
-    peek_text = "<span class='glyphicon glyphicon-folder-open'></span> test.zip<div class='indent'><span class='glyphicon glyphicon-file'></span> test.txt</div>"
-    items = [{'item_name' => 'test.txt', 'item_path' => 'test.txt', 'item_size' => 12, 'media_type' => 'text/plain', 'is_directory' => false}]
-    return_value = {'web_id' => 'test-zip', 'status' => ExtractionStatus::SUCCESS, 'error' => [], 'peek_type' => PeekType::LISTING, 'peek_text' => peek_text, 'nested_items' => items}
-    s3_path = 'messages/test-zip.json'
-    @s3_client.expects(:put_object).with({ body: return_value.to_json, bucket: Settings.aws.s3.json_bucket, key: s3_path})
-    return_value = {'bucket_name' => 'test-bucket', 'object_key' => s3_path, 's3_status' => ExtractionStatus::SUCCESS, 'error' => []}
-    @sqs.expects(:send_message).with({queue_url: Settings.aws.sqs.queue_url,
-                                      message_body: return_value.to_json,
-                                      message_attributes:{}})
+    peek_text = "<span class='glyphicon glyphicon-folder-open'></span> databank-main-demo.zip<div class='indent'><span class='glyphicon glyphicon-file'></span> idb</div><div class='indent'><div class='indent'><span class='glyphicon glyphicon-file'></span> idb-demo-test-two.txt</div></div><div class='indent'><span class='glyphicon glyphicon-file'></span> idb-demo-test.txt</div>"
+    item1 = {'item_name' => 'idb', 'item_path' => 'idb', 'item_size' => 0, 'media_type' => 'directory', 'is_directory' => true}
+    item2 = {'item_name' => 'idb-demo-test-two.txt', 'item_path' => 'idb/idb-demo-test-two.txt', 'item_size' => 3403, 'media_type' => 'text/plain', 'is_directory' => false}
+    item3 = {'item_name' => 'idb-demo-test.txt', 'item_path' => 'idb-demo-test.txt', 'item_size' => 18, 'media_type' => 'text/plain', 'is_directory' => false}
+    items = [item1, item2, item3]
+    return_value = {'web_id' => 'test-extract', 'status' => ExtractionStatus::SUCCESS, 'error' => [], 'peek_type' => PeekType::LISTING, 'peek_text' => peek_text, 'nested_items' => items}
+    s3_path = 'messages/test-extract.json'
+    @stubbed_s3_client.expects(:put_object).with({ body: return_value.to_json, bucket: Settings.aws.s3.json_bucket, key: s3_path})
+    message = {'bucket_name' => 'databank-demo-main', 'object_key' => s3_path, 's3_status' => ExtractionStatus::SUCCESS, 'error' => []}
 
     # test
     @archive_extractor.extract
-  end
-
-  def test_get_storage_path_small
-    # setup
-    resp = mock()
-    @s3_client.expects(:get_object_attributes).with({ bucket: 'test-bucket', key: 'test-key', object_attributes: ['ObjectSize']}).returns(resp)
-    resp.expects(:object_size).returns(12_345)
-
-    # test
-    storage_path = @archive_extractor.get_storage_path
 
     # verify
-    assert_equal(Settings.ephemeral_storage_path, storage_path)
+    assert_sqs_message(message)
+    response = @local_dynamodb_client.get_item(
+        table_name: Settings.aws.dynamodb.lock_table,
+        key: { 'WebId' => 'test-extract' },
+        consistent_read: true
+      )
+    assert_nil response.item, "DynamoDB lock remains for file test-extract"
   end
 
-  def test_get_storage_path_large
+  def test_extract_filepath_error
     # setup
-    resp = mock()
-    @s3_client.expects(:get_object_attributes).with({ bucket: 'test-bucket', key: 'test-key', object_attributes: ['ObjectSize']}).returns(resp)
-    resp.expects(:object_size).returns(23_456_789_123)
+    @archive_extractor.bucket_name = 'non-existent-bucket'
+    @archive_extractor.web_id = 'test-extract-filepath-error'
+    file_path_error = {'error_type' => ErrorType::S3_GET, 'report' => "Error getting filesystem path for test-key with ID test-extract-filepath-error in unknown bucket non-existent-bucket"}
+    message = {'bucket_name' => 'non-existent-bucket', 'object_key' => nil, 's3_status' => ExtractionStatus::ERROR, 'error' => [file_path_error]}
 
     # test
-    storage_path = @archive_extractor.get_storage_path
+    @archive_extractor.extract
 
     # verify
-    assert_equal(Settings.aws.efs.mount_point, storage_path)
+    assert_sqs_message(message)
+    response = @local_dynamodb_client.get_item(
+        table_name: Settings.aws.dynamodb.lock_table,
+        key: { 'WebId' => 'test-extract-filepath-error' },
+        consistent_read: true
+      )
+    assert_nil response.item, "DynamoDB lock remains for file test-extract-filepath-error"
   end
 
-  def test_get_storage_path_key_not_found
+  def test_extract_object_does_not_exist
     # setup
-    resp = Aws::S3::Errors::NoSuchKey.new(nil, nil)
+    @archive_extractor.bucket_name = 'databank-demo-main'
+    @archive_extractor.binary_name = 'does-not-exist.zip'
+    @archive_extractor.web_id = 'test-object-does-not-exist'
+    @archive_extractor.mime_type = 'application/zip'
+    @archive_extractor.object_key = 'does-not-exist.zip'
 
-    @s3_client.stubs(:get_object_attributes).with({ bucket: 'test-bucket', key: 'test-key', object_attributes: ['ObjectSize']}).raises(StandardError)
+    file_path_error = {'error_type' => ErrorType::S3_GET, 'report' => "Filesystem object does not exist for does-not-exist.zip with ID test-object-does-not-exist in bucket databank-demo-main"}
+    message = {'bucket_name' => 'databank-demo-main', 'object_key' => nil, 's3_status' => ExtractionStatus::ERROR, 'error' => [file_path_error]}
+    
+    # test
+    @archive_extractor.extract
+
+    # verify
+    assert_sqs_message(message)
+    response = @local_dynamodb_client.get_item(
+        table_name: Settings.aws.dynamodb.lock_table,
+        key: { 'WebId' => 'test-object-does-not-exist' },
+        consistent_read: true
+      )
+    assert_nil response.item, "DynamoDB lock remains for file test-object-does-not-exist"
+  end
+
+  def test_extract_object_locked
+    # setup
+    @archive_extractor.bucket_name = 'databank-demo-main'
+    @archive_extractor.binary_name = 'databank-main-demo.zip'
+    @archive_extractor.web_id = 'test-object-locked'
+    @archive_extractor.mime_type = 'application/zip'
+    @archive_extractor.object_key = 'databank-main-demo.zip'
+    locked_web_id = 'test-object-locked'
+    owner_task = '0123456789abcdef0123456789abcdef'
+    @local_dynamodb_client.put_item({
+      table_name: Settings.aws.dynamodb.lock_table,
+      item: {
+        'WebId' => locked_web_id,
+        'OwnerTask' => owner_task,
+        'Locked' => true
+      },
+    })
+    @stubbed_ecs_client.stub_responses(:describe_tasks, { tasks: [{ last_status: 'RUNNING' }] })
 
     # test
-    storage_path = @archive_extractor.get_storage_path
+    @archive_extractor.extract
 
     # verify
-    assert_equal(@archive_extractor.error.empty?, false)
+    response = @local_dynamodb_client.get_item(
+        table_name: Settings.aws.dynamodb.lock_table,
+        key: { 'WebId' => 'test-object-locked' },
+        consistent_read: true
+      )
+    refute_nil response.item, "Expected DynamoDB lock for file #{locked_web_id}"
+    assert_equal(owner_task, response.item['OwnerTask'])
   end
 
-  def test_file_exists?
+  def test_extract_object_locked_abandoned
     # setup
-    storage_path = Settings.aws.efs.mount_point
-    lock_path = "#{storage_path}file-exists-id.lock"
-    local_path = "#{storage_path}file-exists-id"
-    @archive_extractor.web_id = 'file-exists-id'
+    @archive_extractor.bucket_name = 'databank-main'
+    @archive_extractor.binary_name = 'databank-main.7z'
+    @archive_extractor.web_id = 'test-object-locked-abandoned'
+    @archive_extractor.mime_type = 'application/x-7z-compressed'
+    @archive_extractor.object_key = 'databank-main.7z'
+    locked_web_id = 'test-object-locked-abandoned'
+    owner_task = '0123456789abcdef0123456789abcdef'
+    @local_dynamodb_client.put_item({
+      table_name: Settings.aws.dynamodb.lock_table,
+      item: {
+        'WebId' => locked_web_id,
+        'OwnerTask' => owner_task,
+        'Locked' => true
+      },
+    })
+    @stubbed_ecs_client.stub_responses(:describe_tasks, { tasks: [] })
+
+    peek_text = "<span class='glyphicon glyphicon-folder-open'></span> databank-main.7z<div class='indent'><span class='glyphicon glyphicon-file'></span> idb</div><div class='indent'><span class='glyphicon glyphicon-file'></span> idb-main-test.txt</div><div class='indent'><div class='indent'><span class='glyphicon glyphicon-file'></span> idb-main-test-two.txt</div></div>"
+    item1 = {'item_name' => 'idb', 'item_path' => 'idb', 'item_size' => 0, 'media_type' => 'directory', 'is_directory' => true}
+    item2 = {'item_name' => 'idb-main-test.txt', 'item_path' => 'idb-main-test.txt', 'item_size' => 27, 'media_type' => 'text/plain', 'is_directory' => false}
+    item3 = {'item_name' => 'idb-main-test-two.txt', 'item_path' => 'idb/idb-main-test-two.txt', 'item_size' => 21, 'media_type' => 'text/plain', 'is_directory' => false}
+    items = [item1, item2, item3]
+    return_value = {'web_id' => 'test-object-locked-abandoned', 'status' => ExtractionStatus::SUCCESS, 'error' => [], 'peek_type' => PeekType::LISTING, 'peek_text' => peek_text, 'nested_items' => items}
+    s3_path = 'messages/test-object-locked-abandoned.json'
+    @stubbed_s3_client.expects(:put_object).with({ body: return_value.to_json, bucket: Settings.aws.s3.json_bucket, key: s3_path})
+    message = {'bucket_name' => 'databank-main', 'object_key' => s3_path, 's3_status' => ExtractionStatus::SUCCESS, 'error' => []}
 
     # test
-    exists = @archive_extractor.file_exists?(storage_path, lock_path, local_path)
-    lock_path_exists = File.exist?(lock_path)
+    @archive_extractor.extract
 
     # verify
-    assert_equal(false, exists)
-    assert_equal(true, lock_path_exists)
-
-    # cleanup
-    FileUtils.rm(lock_path)
+    response = @local_dynamodb_client.get_item(
+        table_name: Settings.aws.dynamodb.lock_table,
+        key: { 'WebId' => 'test-object-locked-abandoned' },
+        consistent_read: true
+      )
+    assert_nil response.item, "DynamoDB lock remains for file #{locked_web_id}"
+    assert_sqs_message(message)
   end
 
-  def test_file_exists_lock_file_exists
+  def test_get_filesystem_path
     # setup
-    storage_path = Settings.aws.efs.mount_point
-    FileUtils.mkdir_p(storage_path) unless File.directory?(storage_path)
-    lock_path = "#{storage_path}file-exists-id.lock"
-    File.new(lock_path, 'w+')
-    local_path = "#{storage_path}file-exists-id"
-    @archive_extractor.web_id = 'file-exists-id'
+    @archive_extractor.bucket_name = 'medusa-demo-main'
+    @archive_extractor.object_key = '123/test.txt'
 
     # test
-    exists = @archive_extractor.file_exists?(storage_path, lock_path, local_path)
+    filesystem_path = @archive_extractor.get_filesystem_path
 
     # verify
-    assert_equal(true, exists)
-
-    # cleanup
-    FileUtils.rm(lock_path)
+    assert_equal('/mnt/medusa-demo-main/123/test.txt', filesystem_path)
   end
 
-  def test_file_exists_local_file_exists
+  def test_get_filesystem_path_does_not_exist
     # setup
-    storage_path = Settings.aws.efs.mount_point
-    FileUtils.mkdir_p(storage_path) unless File.directory?(storage_path)
-    lock_path = "#{storage_path}file-exists-id.lock"
-    local_path = "#{storage_path}file-exists-id"
-    File.new(local_path, 'w+')
-    @archive_extractor.web_id = 'file-exists-id'
+    @archive_extractor.bucket_name = 'does-not-exist'
+    @archive_extractor.object_key = '123/test.txt'
 
     # test
-    exists = @archive_extractor.file_exists?(storage_path, lock_path, local_path)
+    filesystem_path = @archive_extractor.get_filesystem_path
 
     # verify
-    assert_equal(true, exists)
-
-    # cleanup
-    FileUtils.rm(lock_path)
-    FileUtils.rm(local_path)
+    assert_nil(filesystem_path)
   end
 
-  def test_get_object
-    #TODO: Update to use s3_transfer_manager
+  def test_filesystem_object_exists
     # setup
-    local_path = 'test/path'
-    @s3_transfer_manager.expects(:download_file).with(
-                                local_path,
-                                bucket: @archive_extractor.bucket_name,
-                                key: @archive_extractor.object_key,
-                                thread_count: 6,
-                                progress_callback: instance_of(Proc)).returns(true)
+    @archive_extractor.filesystem_path = '/mnt/medusa-demo-main/medusa-demo-main.tar.gz'
 
     # test
-    @archive_extractor.get_object(local_path)
+    exists = @archive_extractor.filesystem_object_exists?
 
     # verify
-    assert_empty(@archive_extractor.error)
+    assert_equal(true, exists) # assuming the file does not exist
   end
 
-  def test_get_object_error
+  def test_filesystem_object_exists_does_not_exist
     # setup
-    local_path = "test/path"
-    @s3_transfer_manager.stubs(:download_file).with(
-                                local_path,
-                                bucket: @archive_extractor.bucket_name,
-                                key: @archive_extractor.object_key,
-                                thread_count: 6,
-                                progress_callback: instance_of(Proc)).raises(StandardError)
+    @archive_extractor.filesystem_path = '/mnt/medusa-demo-main/does-not-exist.txt'
 
-    # test and verify
-    error = @archive_extractor.get_object(local_path)
+    # test
+    exists = @archive_extractor.filesystem_object_exists?
 
-    #verify
-    assert(error.first.value?(ErrorType::S3_GET))
+    # verify
+    assert_equal(false, exists) # assuming the file does not exist
+  end
+
+  def test_get_fargate_id
+    # setup
+    fargate_id_exp = '158d1c8083dd49d6b527399fd6414f5c'
+
+    # test
+    fargate_id_act = @archive_extractor.get_fargate_id
+
+    # verify
+    assert_equal(fargate_id_exp, fargate_id_act)
+  end
+
+  def test_file_locked_reports_dynamodb_error
+    @local_dynamodb_client.expects(:put_item).raises(StandardError, 'DynamoDB unavailable')
+    ArchiveExtractor::LOGGER.expects(:error).with('Error checking file lock: DynamoDB unavailable')
+
+    assert_equal([nil, nil], @archive_extractor.file_locked?('task-id'))
+  end
+
+  def test_rescue_locked_file_reports_dynamodb_error
+    @local_dynamodb_client.expects(:put_item).raises(StandardError, 'DynamoDB unavailable')
+    ArchiveExtractor::LOGGER.expects(:error).with('Error rescuing locked file: DynamoDB unavailable')
+
+    @archive_extractor.rescue_locked_file('task-id')
+  end
+
+  def test_unlock_file_reports_dynamodb_error
+    @local_dynamodb_client.expects(:delete_item).raises(StandardError, 'DynamoDB unavailable')
+    ArchiveExtractor::LOGGER.expects(:error).with('Error unlocking file: DynamoDB unavailable')
+
+    @archive_extractor.unlock_file
+  end
+
+  def test_locked_file_abandoned_reports_ecs_error
+    @stubbed_ecs_client.expects(:describe_tasks)
+                       .with({cluster: Settings.aws.ecs.cluster, tasks: ['task-id']})
+                       .raises(StandardError, 'ECS unavailable')
+    ArchiveExtractor::LOGGER.expects(:error).with('Error describing ECS tasks: ECS unavailable')
+
+    assert_equal(false, @archive_extractor.locked_file_abandoned?('task-id'))
+  end
+
+  def test_send_sqs_message_reports_error
+    @local_sqs_client.expects(:send_message).raises(StandardError, 'SQS unavailable')
+    ArchiveExtractor::LOGGER.expects(:error).with(
+      "Error sending message in queue #{Settings.aws.sqs.queue_name} for object test-key with ID test-id: SQS unavailable"
+    )
+
+    @archive_extractor.send_sqs_message({'test' => 'message'})
   end
 
   def test_perform_extraction
     # setup
-    binary_name = 'test.zip'
-    web_id = 'test-zip'
-    mime_type = 'application/zip'
-    local_path = "#{ENV['RUBY_HOME']}/test/test.zip"
-    extraction = Extraction.new(binary_name, local_path, web_id, mime_type)
+    binary_name = 'medusa-demo-main.tar.gz'
+    web_id = 'test-extraction'
+    mime_type = 'application/gzip'
+    filesystem_path = "/mnt/medusa-demo-main/medusa-demo-main.tar.gz"
+    extraction = Extraction.new(binary_name, filesystem_path, web_id, mime_type)
 
     #test
     return_value = @archive_extractor.perform_extraction(extraction)
 
     # verify
+    exp_peek_text = "<span class='glyphicon glyphicon-folder-open'></span> medusa-demo-main.tar.gz<div class='indent'><span class='glyphicon glyphicon-file'></span> med</div><div class='indent'><div class='indent'><span class='glyphicon glyphicon-file'></span> med-demo-test-two.txt</div></div><div class='indent'><span class='glyphicon glyphicon-file'></span> med-demo-test.txt</div>"
+    item1 = {'item_name' => 'med', 'item_path' => 'med', 'item_size' => 0, 'media_type' => 'directory', 'is_directory' => true}
+    item2 = {'item_name' => 'med-demo-test-two.txt', 'item_path' => 'med/med-demo-test-two.txt', 'item_size' => 25, 'media_type' => 'text/plain', 'is_directory' => false}
+    item3 = {'item_name' => 'med-demo-test.txt', 'item_path' => 'med-demo-test.txt', 'item_size' => 16, 'media_type' => 'text/plain', 'is_directory' => false}
+    items = [item1, item2, item3]
     assert(return_value.value?(PeekType::LISTING))
-    exp_peek_text = "<span class='glyphicon glyphicon-folder-open'></span> test.zip<div class='indent'><span class='glyphicon glyphicon-file'></span> test.txt</div>"
     assert(return_value.value?(exp_peek_text))
-
+    assert(return_value.value?(items))
   end
 
   def test_perform_extraction_error
     # setup
-    mock_extraction = mock()
-    mock_extraction.stubs(:process).raises(StandardError)
+    binary_name = 'does-not-exist.zip'
+    web_id = 'test-extraction-error'
+    mime_type = 'application/zip'
+    filesystem_path = '/mnt/medusa-demo-main/does-not-exist.zip'
+
     # test
-    return_value = @archive_extractor.perform_extraction(mock_extraction)
+    return_value = @archive_extractor.perform_extraction(Extraction.new(binary_name, filesystem_path, web_id, mime_type))
     # verify
     assert(return_value.value?(PeekType::NONE))
     assert(return_value.value?(ExtractionStatus::ERROR))
@@ -216,19 +300,19 @@ class TestArchiveExtractor < Minitest::Test
   def test_send_sqs_message
     # setup
     return_value = {'test' => 'retVal'}
-    @sqs.expects(:send_message).with({queue_url: Settings.aws.sqs.queue_url,
-                                                      message_body: return_value.to_json,
-                                                      message_attributes:{}})
 
     # test
     @archive_extractor.send_sqs_message(return_value)
+
+    # verify
+    assert_sqs_message(return_value)
   end
 
   def test_put_json_response
     # setup
     return_value = {'test' => 'retVal'}
     s3_path = 'test/s3/key'
-    @s3_client.expects(:put_object).with({ body: return_value.to_json, bucket: Settings.aws.s3.json_bucket, key: s3_path})
+    @stubbed_s3_client.expects(:put_object).with({ body: return_value.to_json, bucket: Settings.aws.s3.json_bucket, key: s3_path})
 
     # test
     s3_put_status, s3_put_error = @archive_extractor.put_json_response(return_value, s3_path)
@@ -242,10 +326,9 @@ class TestArchiveExtractor < Minitest::Test
     # setup
     return_value = {'test' => 'error'}
     s3_path = 'test/s3/error'
-    @s3_client.stubs(:put_object).with({body: return_value.to_json,
+    @stubbed_s3_client.stubs(:put_object).with({body: return_value.to_json,
                                         bucket: Settings.aws.s3.json_bucket,
                                         key: s3_path}).raises(StandardError)
-
 
     # test
     s3_put_status, s3_put_error = @archive_extractor.put_json_response(return_value, s3_path)
@@ -254,5 +337,19 @@ class TestArchiveExtractor < Minitest::Test
     assert_equal(ExtractionStatus::ERROR, s3_put_status)
     assert(s3_put_error.any?)
   end
-end
 
+  def assert_sqs_message(message)
+    sqs_response = @local_sqs_client.receive_message(queue_url: Settings.aws.sqs.queue_url,
+                                                     max_number_of_messages: 10,
+                                                     wait_time_seconds: 5,
+                                                     visibility_timeout: 0)
+    received_messages = sqs_response.messages.map { |sqs_message| JSON.parse(sqs_message.body) }
+    sqs_response.messages.each do |sqs_message|
+      next unless received_messages.include?(JSON.parse(sqs_message.body))
+
+      @local_sqs_client.delete_message(queue_url: Settings.aws.sqs.queue_url,
+                                       receipt_handle: sqs_message.receipt_handle)
+    end
+    assert_includes received_messages, message
+  end
+end

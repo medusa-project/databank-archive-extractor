@@ -17,14 +17,17 @@ gem 'ffi-libarchive'
 # Use os to interact with operating system
 gem 'os'
 
-# Use mimemagic to find the mime type of a file from the extension or content
-gem "mimemagic", "~> 0.3.6"
-
 gem "rake", "~> 13.0"
+
+gem "aws-sdk-dynamodb"
+
+gem "aws-sdk-ecs"
 
 gem "aws-sdk-s3", '>= 1.208.0'
 
 gem "aws-sdk-sqs"
+
+gem 'marcel'
 
 gem 'minitest'
 
@@ -35,8 +38,6 @@ gem 'csv'
 gem 'open3'
 
 gem 'simplecov'
-
-gem 'nokogiri', '>= 1.19.3'
 
 gem 'ruby-filemagic', '>= 0.7.1'
 

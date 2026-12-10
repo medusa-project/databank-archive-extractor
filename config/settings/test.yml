@@ -1,9 +1,10 @@
 aws:
-    efs:
-        mount_point: "test/efs/"
+    dynamodb:
+        lock_table: "databank-archive-extractor-test-table"
+    ecs:
+        cluster: "databank-archive-extractor-test"
     sqs:
         queue_name: "extractor-to-databank-test"
-        queue_url: "https://sqs.us-east-2.amazonaws.com/721945215539/extractor-to-databank-test"
+        queue_url: "http://elasticmq-extractor:9324/queue/extractor-to-databank-test"
     s3:
         json_bucket: "databank-test-main"
-ephemeral_storage_path: "test/tmp/extractor/"

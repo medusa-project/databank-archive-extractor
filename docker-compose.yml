@@ -1,0 +1,91 @@
+services:
+  extractor:
+    platform: linux/arm64/v8
+    image: databank-archive-extractor-test:latest
+    build:
+      context: .
+      dockerfile: docker/extractor/Dockerfile-test
+    command: bash -c "rake test"
+    depends_on:
+      dynamodb-init:
+        condition: service_completed_successfully
+      elasticmq-extractor:
+        condition: service_started
+    environment:
+      TEST_S3_MOUNTS: "true"
+      AWS_ACCESS_KEY_ID: dummyaccesskey
+      AWS_SECRET_ACCESS_KEY: dummysecretkey
+      AWS_DEFAULT_REGION: us-east-2
+    volumes:
+      - type: bind
+        source: ./test/data/databank-demo-main
+        target: /mnt/databank-demo-main
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./test/data/databank-main
+        target: /mnt/databank-main
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./test/data/medusa-demo-main
+        target: /mnt/medusa-demo-main
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./test/data/medusa-main
+        target: /mnt/medusa-main
+        read_only: true
+        bind:
+          create_host_path: false
+  dynamodb-local-extractor:
+    image: amazon/dynamodb-local:latest
+    container_name: dynamodb-local-extractor
+    ports:
+      - "8000:8000"
+    command: "-jar DynamoDBLocal.jar -inMemory -sharedDb"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:8000 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  dynamodb-init:
+    image: amazon/aws-cli:latest
+    depends_on:
+      dynamodb-local-extractor:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: dummyaccesskey
+      AWS_SECRET_ACCESS_KEY: dummysecretkey
+      AWS_DEFAULT_REGION: us-east-2
+    volumes:
+      - ./docker/dynamodb/table-schema.json:/tmp/table-schema.json:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        table_exists=$$(aws dynamodb list-tables \
+          --endpoint-url http://dynamodb-local-extractor:8000 \
+          --query "contains(TableNames, 'databank-archive-extractor-test-table')" \
+          --output text)
+        if [ "$$table_exists" = "False" ]; then
+          aws dynamodb create-table \
+            --endpoint-url http://dynamodb-local-extractor:8000 \
+            --cli-input-json file:///tmp/table-schema.json
+        fi
+        aws dynamodb wait table-exists \
+          --endpoint-url http://dynamodb-local-extractor:8000 \
+          --table-name databank-archive-extractor-test-table
+  elasticmq-extractor:
+    image: softwaremill/elasticmq-native:latest
+    container_name: elasticmq-extractor
+    ports:
+      - "9324:9324"  # SQS REST API
+      - "9325:9325"  # Optional Web UI
+    volumes:
+      # Mounts your local config to the expected path inside the container
+      - ./docker/elasticMQ/elasticmq.conf:/opt/elasticmq.conf

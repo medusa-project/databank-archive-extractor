@@ -5,6 +5,7 @@ ENV RUBY_ENV=test
 ENV RAILS_LOG_TO_STDOUT=true
 ENV RUBY_HOME=/extractor
 ENV IS_DOCKER=true
+ENV ECS_CONTAINER_METADATA_URI_V4="file:///extractor/test"
 
 RUN apt-get update && apt-get install -y \
   build-essential \
@@ -24,6 +25,3 @@ RUN gem install bundler && bundle install
 
 # Copy the main application, except whatever is listed in .dockerignore.
 COPY . ./
-
-#RUN rake test
-RUN ["rake", "test"]

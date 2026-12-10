@@ -2,8 +2,7 @@
 require 'json'
 require 'os'
 require 'mime/types'
-require 'mimemagic'
-require 'mimemagic/overlay'
+require 'marcel'
 require 'zip'
 require 'zlib'
 require 'ffi-libarchive'
@@ -21,19 +20,30 @@ require_relative 'mime_type'
 
 class Extraction
 
-  attr_accessor :binary_name, :storage_path, :status, :peek_type, :peek_text, :id, :nested_items, :error, :mime_type, :archive_retry
+  attr_accessor :binary_name, :filesystem_path, :status, :peek_type, :peek_text, :id, :nested_items, :error, :mime_type
   ALLOWED_CHAR_NUM = 1024 * 8
   ALLOWED_DISPLAY_BYTES = ALLOWED_CHAR_NUM * 8
+  GZIP_READ_SIZE = 1024 * 1024
+  HEADER_READ_SIZE = 4096
+  # Regular expression to parse TAR file listing lines
+  TAR_LINE_REGEX = /\A
+    (?<type>[d\-lcbps])
+    (?<perms>[rwxstST\-]{9})[+@.]?\s+
+    (?<identity>(?:\d+\s+[^\s\/]+\s+\S+|[^\s\/]+\/\S+|[^\s\/]+\s+\S+))\s+
+    (?<size>\d+)\s+
+    (?<mtime>(?:\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)|(?:[A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})))\s+
+    (?<rest>.+)
+    \z/x
+
   STDOUT.sync = true
   LOGGER = Logger.new(STDOUT)
-  def initialize(binary_name, storage_path, id, mime_type)
+  def initialize(binary_name, filesystem_path, id, mime_type)
     @binary_name = binary_name
-    @storage_path = storage_path
+    @filesystem_path = filesystem_path
     @id = id
     @mime_type = mime_type
     @nested_items = []
     @error = []
-    @archive_retry = false
   end
 
   def process
@@ -83,21 +93,14 @@ class Extraction
   end
 
 
-  def mime_from_path(path)
-    file = File.open("#{path}")
-    file_mime_response = MimeMagic.by_path(file).to_s
-    file.close
+  def mime_from_magic_bytes(header, entry_name)
+    file_mime_response = Marcel::MimeType.for(StringIO.new(header), name: entry_name)
 
-    if file_mime_response.length > 0
+    if file_mime_response != 'application/octet-stream'
       file_mime_response
     else
-      file_mime_response = `file --mime -b "#{path}"`
-      if file_mime_response
-        response_parts = file_mime_response.split(";")
-        return response_parts[0]
-      else
-        nil
-      end
+      file_mime_response = mime_from_filename(entry_name)
+      file_mime_response = file_mime_response || 'application/octet-stream'
     end
   end
 
@@ -121,25 +124,22 @@ class Extraction
     begin
       LOGGER.info("Extracting zip file #{@binary_name}")
       entry_paths = []
-      Zip::File.open(@storage_path) do |zip_file|
-        zip_file.each do |entry|
+      Zip::InputStream.open(@filesystem_path) do |zip_file|
+        while (entry = zip_file.get_next_entry)
           if entry.name_safe?
-            entry_paths = extract_entry(entry, entry.name, entry_paths, ExtractionType::ZIP)
+            # Read ONLY the first 4 KB of the uncompressed entry into RAM
+            header =  zip_file.read(HEADER_READ_SIZE) || ""
+            entry_paths = extract_entry(entry, entry.name, header, entry_paths)
           end
         end
       end
       handle_entry_paths(entry_paths)
-      return true
     rescue StandardError => ex
       error_message = ex.message
-      storage_error = error_message.include?("No space left on device")
       deflate64_error = error_message.include?("Deflate64")
-      if storage_error && !@archive_retry
-        LOGGER.error("Storage error detected, retrying extraction: #{error_message}")
-        storage_error_retry(ExtractionType::ZIP)
-      elsif deflate64_error
+      if deflate64_error
         LOGGER.error("Deflate64 error detected, attempting to extract as archive")
-        extract_archive_cli
+        extract_archive_7z_cli
       else
         @status = ExtractionStatus::ERROR
         @peek_type = PeekType::NONE
@@ -149,31 +149,7 @@ class Extraction
     end
   end
 
-  def storage_error_retry(archive_type)
-    begin
-      efs_storage_path = @storage_path.gsub(Settings.ephemeral_storage_path, Settings.aws.efs.mount_point)
-      dirname = File.dirname(efs_storage_path)
-      FileUtils.mkdir_p(dirname) unless File.directory?(dirname)
-      #copy file to efs storage path
-      FileUtils.cp(@storage_path, efs_storage_path)
-      @storage_path = efs_storage_path
-      if archive_type == ExtractionType::ZIP
-        @archive_retry = true
-        extract_zip
-      end
-    rescue StandardError => ex
-      @status = ExtractionStatus::ERROR
-      @peek_type = PeekType::NONE
-      report_problem("problem extracting #{archive_type} listing for task: #{ex.message}")
-    ensure
-      if File.exist?(@storage_path)
-        FileUtils.rm_rf(dirname, verbose: true) unless ENV['RUBY_ENV'] == 'test'
-        File.directory?(dirname) ? LOGGER.error("EFS Retry: Unable to remove #{dirname}") : LOGGER.info("EFS Retry: Removed #{dirname}") unless ENV['RUBY_ENV'] == 'test'
-      end
-    end
-  end
-
-  def extract_archive_cli
+  def extract_archive_7z_cli
     begin
         LOGGER.info("Extracting file with 7z CLI #{@binary_name}")
         entry_paths = []
@@ -181,7 +157,7 @@ class Extraction
             '7z', 'l',
             '-slt',      # Show technical info as key = value pairs
             '-ba',       # Bare output (suppress banner & header/footer text)
-            @storage_path
+            @filesystem_path
         ]
 
         stdout, stderr, status = Open3.capture3(*cmd)
@@ -202,7 +178,6 @@ class Extraction
         end
 
         handle_entry_paths(entry_paths)
-        return true
     rescue StandardError => ex
         @status = ExtractionStatus::ERROR
         @peek_type = PeekType::NONE
@@ -267,9 +242,11 @@ class Extraction
     begin
       LOGGER.info("Extracting archive file #{@binary_name}")
       entry_paths = []
-      Archive.read_open_filename(@storage_path) do |ar|
+      Archive.read_open_filename(@filesystem_path) do |ar|
         while entry = ar.next_header
-          entry_paths = extract_entry(entry, entry.pathname, entry_paths, ExtractionType::ARCHIVE)
+          # Read ONLY the first 4 KB of the uncompressed entry into RAM
+          header = ar.read_data(HEADER_READ_SIZE) || ""
+          entry_paths = extract_entry(entry, entry.pathname, header, entry_paths)
         end
       end
       handle_entry_paths(entry_paths)
@@ -280,42 +257,53 @@ class Extraction
       report_problem("problem extracting archive listing for task #{@id}: #{e.message}")
       return false
     rescue StandardError => ex
-      LOGGER.error(ex)
-      @status = ExtractionStatus::ERROR
-      @peek_type = PeekType::NONE
-      report_problem("problem extracting archive listing for task #{@id}: #{ex.message}")
-      return false
+      error_message = ex.message
+      octal_string_error = error_message.include?("is not an octal string")
+      if octal_string_error
+        LOGGER.error("Encountered octal string error while extracting gzip file #{@binary_name}, attempting libarchive")
+        @nested_items.slice!(initial_item_count..-1)
+        extract_archive_tar_cli
+      else
+        LOGGER.error(ex)
+        @status = ExtractionStatus::ERROR
+        @peek_type = PeekType::NONE
+        report_problem("problem extracting archive listing for task #{@id}: #{ex.message}")
+        return false
+      end
     end
   end
 
   def extract_gzip
+    initial_item_count = @nested_items.length
     begin
       LOGGER.info("Extracting gzip file #{@binary_name}")
       entry_paths = []
-      gzip_extract = Zlib::GzipReader.open(@storage_path)
-      extracted_mime = FileMagic.new(FileMagic::MAGIC_MIME).buffer(gzip_extract.readline)
+      gzip_extract = Zlib::GzipReader.open(@filesystem_path)
+      extracted_mime = FileMagic.new(FileMagic::MAGIC_MIME).buffer(gzip_extract.read(512).to_s)
       mime_parts = extracted_mime.split(";")[0].split("/")
       subtype = mime_parts[1].downcase
       gzip_extract.rewind
       if MimeType::TAR.include?(subtype)
         LOGGER.info("Processing tar gzip #{@binary_name}")
-        begin
-          tar_extract = Gem::Package::TarReader.new(gzip_extract)
-          tar_extract.rewind # The extract has to be rewound after every iteration
-          tar_extract.each do |entry|
-            entry_paths = extract_entry(entry, entry.full_name, entry_paths, ExtractionType::GZIP)
-          end
+        extract_archive
+        # begin
+        #   tar_extract = Gem::Package::TarReader.new(gzip_extract)
+        #   tar_extract.rewind # The extract has to be rewound after every iteration
+        #   tar_extract.each do |entry|
+        #     entry_paths = extract_entry(entry, entry.full_name, entry_paths)
+        #   end
 
-        ensure
-          tar_extract.close
-        end
+        # ensure
+        #   tar_extract.close if tar_extract
+        # end
       else
         LOGGER.info("Processing non tar gzip #{@binary_name}")
         entry_name = gzip_extract.orig_name
+        entry_name = @binary_name.sub(/\.gz\z/i, '') if entry_name.nil? || entry_name.empty?
         entry_path = valid_entry_path(entry_name)
         if entry_path && !is_ds_store(entry_path) && !is_mac_thing(entry_path) && !is_mac_tar_thing(entry_path)
           entry_paths << entry_path
-          gzip_extract.readpartial((1024**2)*400) while !gzip_extract.eof?
+          gzip_extract.readpartial(GZIP_READ_SIZE) while !gzip_extract.eof?
           entry_size = gzip_extract.tell
           mime_guess = mime_from_filename(entry_name) || 'application/octet-stream'
           create_item(entry_path,
@@ -324,27 +312,83 @@ class Extraction
                       mime_guess,
                       false)
         end
+        handle_entry_paths(entry_paths)
       end
-      handle_entry_paths(entry_paths)
-
     rescue StandardError => ex
-      error_message = ex.message
-      octal_string_error = error_message.include?("is not an octal string")
-      if octal_string_error
-        LOGGER.error("Encountered octal string error while extracting gzip file #{@binary_name}, attempting CLI extraction")
-        extract_archive_cli
-      else
-        @status = ExtractionStatus::ERROR
-        @peek_type = PeekType::NONE
-        report_problem("problem extracting gzip listing for task #{@id}: #{ex.message}")
-        return false
-      end
+      @status = ExtractionStatus::ERROR
+      @peek_type = PeekType::NONE
+      report_problem("problem extracting gzip listing for task #{@id}: #{ex.message}")
+      return false
     end
   ensure
-    gzip_extract.close
+    gzip_extract.close if gzip_extract
   end
 
-  def extract_entry(entry, entry_name, entry_paths, type)
+  ### TODO: TEST replacing this with call to extract_archive instead!
+  def extract_archive_tar_cli
+    begin
+      LOGGER.info("Extracting file with TAR CLI #{@binary_name}")
+      entry_paths = []
+      cmd = [
+          'tar',
+          '-vtzf',
+          @filesystem_path
+      ]
+
+      stdout, stderr, status = Open3.capture3(*cmd)
+
+      unless status.success?
+          LOGGER.error("TAR extraction failed: #{stderr.strip}")
+          @status = ExtractionStatus::ERROR
+          @peek_type = PeekType::NONE
+          report_problem("problem extracting archive with CLI for task: #{stderr.strip}")
+          raise "CLI execution failed (exit code #{status.exitstatus}): #{stderr.strip}"
+      end
+      entries = parse_tar_cli_listing(stdout)
+
+      entries.each do |entry|
+          entry_name = entry['Path']
+          entry_size = entry['Size'].to_i
+          entry_paths = extract_cli_entry(entry_name, entry_size, entry_paths)
+      end
+
+      handle_entry_paths(entry_paths)
+    rescue StandardError => ex
+        @status = ExtractionStatus::ERROR
+        @peek_type = PeekType::NONE
+        report_problem("problem extracting archive with CLI for task: #{ex.message}")
+        raise ex
+    end
+  end
+
+  def parse_tar_cli_listing(stdout)
+    entries = []
+    stdout.each_line do |line|
+      line.chomp!
+      match = TAR_LINE_REGEX.match(line)
+      next unless match
+      
+      path, _link_target = split_path_and_link(match[:type], match[:rest])
+      
+      entries << {
+        'Path' => path,
+        'Size' => match[:size]
+      }
+    end
+    entries
+  end
+
+  def split_path_and_link(type, rest)
+    if type == 'l' && rest.include?(' -> ')
+        rest.split(' -> ', 2)
+    elsif rest.include?(' link to ')
+        rest.split(' link to ', 2)
+    else
+        [rest, nil]
+    end
+  end
+
+  def extract_entry(entry, entry_name, header, entry_paths)
     entry_path = valid_entry_path(entry_name)
     if entry_path && !is_ds_store(entry_path) && !is_mac_thing(entry_path) && !is_mac_tar_thing(entry_path)
       entry_paths << entry_path
@@ -355,33 +399,14 @@ class Extraction
                     'directory',
                     true)
       else
-        storage_dir = File.dirname(@storage_path)
-        extracted_entry_path = File.join(storage_dir, entry_path)
-        extracted_entry_dir = File.dirname(extracted_entry_path)
-        FileUtils.mkdir_p extracted_entry_dir
-
-        raise Exception.new("extracted entry somehow already there?!!?!") if File.exist?(extracted_entry_path)
-
-        file = nil
-        case type
-        when ExtractionType::ZIP
-          entry.extract(destination_directory: storage_dir)
-        else
-          file = File.open(extracted_entry_path, 'wb')
-        end
-        raise("extracting #{type} entry not working!") unless File.exist?(extracted_entry_path)
-
-        mime_guess = mime_from_path(extracted_entry_path) ||
-          mime_from_filename(entry_name) ||
-          'application/octet-stream'
+        mime_guess = mime_from_magic_bytes(header, entry_name) || 'application/octet-stream'
+        # mime_guess = mime_from_filename(entry_name) || 'application/octet-stream'
 
         create_item(entry_path,
                     name_part(entry_path),
                     entry.size,
                     mime_guess,
                     false)
-        file.close if file
-        File.delete(extracted_entry_path) if File.exist?(extracted_entry_path)
       end
     end
     entry_paths

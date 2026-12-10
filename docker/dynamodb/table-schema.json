@@ -1,0 +1,10 @@
+{
+  "TableName": "databank-archive-extractor-test-table",
+  "KeySchema": [
+    { "AttributeName": "WebId", "KeyType": "HASH" }
+  ],
+  "AttributeDefinitions": [
+    { "AttributeName": "WebId", "AttributeType": "S" }
+  ],
+  "BillingMode": "PAY_PER_REQUEST"
+}
