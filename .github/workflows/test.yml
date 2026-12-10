@@ -18,11 +18,11 @@ jobs:
           cache-from: type=gha,scope=extractor-test
           cache-to: type=gha,scope=extractor-test,mode=max
       - name: Run tests
-        # `run` starts the dependencies and exits with the databank-archive-extractor-test service's exit code.
-        run: docker compose run --rm databank-archive-extractor-test
+        # `run` starts the dependencies and exits with the extractor service's exit code.
+        run: docker compose run --rm extractor
       - name: Show service logs
         if: failure()
-        run: docker compose logs dynamodb-local-extractor dynamodb-init elasticmq-extractor databank-archive-extractor-test
+        run: docker compose logs dynamodb-local-extractor dynamodb-init elasticmq-extractor
       - name: Tear down
         if: always()
         run: docker compose down --volumes --remove-orphans
